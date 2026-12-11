@@ -1,0 +1,4 @@
+/target
+/psq_data*
+*.json
+!Cargo.lock

@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="UTF-8"><title>PostQoin Explorer</title></head>
+<body style="font-family:monospace;background:#0d1117;color:#c9d1d9;padding:20px">
+<h1 style="color:#58a6ff">PostQoin (PSQ) - Block Explorer</h1>
+<p>Altura: <b id="h">-</b> | Mempool: <b id="m">-</b> | Contas: <b id="a">-</b></p>
+<input id="addr" size="46" placeholder="0x..."> <button onclick="lookup()">Buscar</button>
+<pre id="res"></pre>
+<table border="1" cellpadding="6" style="border-collapse:collapse;width:100%">
+<thead><tr><th>Altura</th><th>Hash</th><th>Minerador</th><th>Txs</th><th>Nonce</th></tr></thead>
+<tbody id="tb"></tbody>
+</table>
+<script>
+async function rpc(method, params = {}) {
+  const r = await fetch("/", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({jsonrpc:"2.0",method,params,id:1}) });
+  return (await r.json()).result;
+}
+async function refresh() {
+  const i = await rpc("getChainInfo");
+  if (!i) return;
+  document.getElementById("h").textContent = "#" + i.height;
+  document.getElementById("m").textContent = i.mempoolSize;
+  document.getElementById("a").textContent = i.accountCount;
+  const tb = document.getElementById("tb");
+  tb.innerHTML = "";
+  for (let h = i.height; h >= Math.max(0, i.height - 9); h--) {
+    const b = await rpc("getBlockByNumber", {height: h});
+    if (!b) continue;
+    tb.innerHTML += `<tr><td>#${b.height}</td><td>${b.hash.slice(0,20)}...</td><td>${b.miner.slice(0,18)}...</td><td>${b.txCount}</td><td>${b.nonce}</td></tr>`;
+  }
+}
+async function lookup() {
+  const a = document.getElementById("addr").value.trim();
+  if (!a) return;
+  document.getElementById("res").textContent = JSON.stringify(await rpc("psq_getBalance", {address: a}), null, 2);
+}
+refresh(); setInterval(refresh, 5000);
+</script>
+</body>
+</html>

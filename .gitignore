@@ -2,3 +2,4 @@
 /psq_data*
 *.json
 !Cargo.lock
+/wallets

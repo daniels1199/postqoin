@@ -3,3 +3,4 @@
 *.json
 !Cargo.lock
 /wallets
+**/bak

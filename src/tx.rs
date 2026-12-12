@@ -8,6 +8,9 @@ pub enum Transaction {
         ed_pk: [u8; 32],
         nonce: u64,
         fee: u64,
+        max_uses: u32,
+        expires_at_height: u64,
+        allowed_recipients: Vec<[u8; 20]>,
         signature: Vec<u8>,
     },
     Transfer {
@@ -32,12 +35,28 @@ impl Transaction {
     pub fn signing_payload(&self) -> Vec<u8> {
         let mut buf = Vec::new();
         match self {
-            Transaction::DelegateKey { slh_pk, ed_pk, nonce, fee, .. } => {
+            Transaction::DelegateKey {
+                slh_pk,
+                ed_pk,
+                nonce,
+                fee,
+                max_uses,
+                expires_at_height,
+                allowed_recipients,
+                ..
+            } => {
                 buf.push(0x01);
                 buf.extend_from_slice(slh_pk);
                 buf.extend_from_slice(ed_pk);
                 buf.extend_from_slice(&nonce.to_le_bytes());
                 buf.extend_from_slice(&fee.to_le_bytes());
+                buf.extend_from_slice(&max_uses.to_le_bytes());
+                buf.extend_from_slice(&expires_at_height.to_le_bytes());
+                let count = allowed_recipients.len() as u16;
+                buf.extend_from_slice(&count.to_le_bytes());
+                for addr in allowed_recipients {
+                    buf.extend_from_slice(addr);
+                }
             }
             Transaction::Transfer { from, to, amount, nonce, fee, .. } => {
                 buf.push(0x02);
@@ -77,7 +96,8 @@ impl Transaction {
         }
         match data[0] {
             0x01 => {
-                if data.len() != 1 + 32 + 32 + 8 + 8 + 7856 {
+                // Minimo: 1 + 32 + 32 + 8 + 8 + 4 + 8 + 2 (count) + 7856 (sig) = 7951 bytes
+                if data.len() < 1 + 32 + 32 + 8 + 8 + 4 + 8 + 2 + 7856 {
                     return Err("Tamanho invalido para TX_DELEGATE_KEY");
                 }
                 let mut slh_pk = [0u8; 32];
@@ -86,8 +106,34 @@ impl Transaction {
                 ed_pk.copy_from_slice(&data[33..65]);
                 let nonce = u64::from_le_bytes(data[65..73].try_into().unwrap());
                 let fee = u64::from_le_bytes(data[73..81].try_into().unwrap());
-                let signature = data[81..].to_vec();
-                Ok(Transaction::DelegateKey { slh_pk, ed_pk, nonce, fee, signature })
+                let max_uses = u32::from_le_bytes(data[81..85].try_into().unwrap());
+                let expires_at_height = u64::from_le_bytes(data[85..93].try_into().unwrap());
+                let count = u16::from_le_bytes(data[93..95].try_into().unwrap()) as usize;
+
+                let whitelist_end = 95 + (count * 20);
+                if data.len() != whitelist_end + 7856 {
+                    return Err("Tamanho divergente da whitelist na TX_DELEGATE_KEY");
+                }
+
+                let mut allowed_recipients = Vec::with_capacity(count);
+                for i in 0..count {
+                    let start = 95 + (i * 20);
+                    let mut addr = [0u8; 20];
+                    addr.copy_from_slice(&data[start..start + 20]);
+                    allowed_recipients.push(addr);
+                }
+
+                let signature = data[whitelist_end..].to_vec();
+                Ok(Transaction::DelegateKey {
+                    slh_pk,
+                    ed_pk,
+                    nonce,
+                    fee,
+                    max_uses,
+                    expires_at_height,
+                    allowed_recipients,
+                    signature,
+                })
             }
             0x02 => {
                 if data.len() != 1 + 20 + 20 + 8 + 8 + 8 + 64 {

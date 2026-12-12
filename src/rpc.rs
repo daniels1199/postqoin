@@ -53,6 +53,15 @@ fn rpc_error(id: Value, code: i32, message: &str) -> String {
 fn extract_str(params: &Value, key: &str, idx: usize) -> Option<String> {
     params.get(key).and_then(|v| v.as_str()).or_else(|| params.get(idx).and_then(|v| v.as_str())).map(|s| s.to_string())
 }
+
+fn tx_nonce(tx: &Transaction) -> u64 {
+    match tx {
+        Transaction::DelegateKey { nonce, .. }
+        | Transaction::Transfer { nonce, .. }
+        | Transaction::RevokeKey { nonce, .. } => *nonce,
+    }
+}
+
 fn format_block_json(block: &Block) -> Value {
     let txs: Vec<Value> = block.transactions.iter().map(|tx| match tx {
         Transaction::Transfer { to, amount, fee, nonce, .. } => json!({
@@ -65,9 +74,10 @@ fn format_block_json(block: &Block) -> Value {
             "from": format!("0x{}", hex::encode(tx.sender())), "newEdPk": format!("0x{}", hex::encode(new_ed_pk)),
             "fee": fee, "nonce": nonce
         }),
-        Transaction::DelegateKey { fee, nonce, .. } => json!({
+        Transaction::DelegateKey { fee, nonce, max_uses, expires_at_height, .. } => json!({
             "type": "DelegateKey", "hash": format!("0x{}", hex::encode(tx.hash())),
-            "from": format!("0x{}", hex::encode(tx.sender())), "fee": fee, "nonce": nonce
+            "from": format!("0x{}", hex::encode(tx.sender())), "fee": fee, "nonce": nonce,
+            "maxUses": max_uses, "expiresAtHeight": expires_at_height
         }),
     }).collect();
 
@@ -93,42 +103,88 @@ fn handle_rpc_call(body: &str, shared: &Arc<Mutex<SharedNodeState>>) -> String {
             let bytes = match hex::decode(&addr_hex) { Ok(b) if b.len() == 20 => b, _ => return rpc_error(req.id, -32602, "Endereco invalido") };
             let mut addr = [0u8; 20];
             addr.copy_from_slice(&bytes);
+
             let guard = shared.lock().unwrap();
-            let (bal, confirmed_nonce, has_delegated) = guard.state.accounts.get(&addr).map(|a| (a.balance, a.nonce, a.active_ed_pk.is_some())).unwrap_or((0, 0, false));
-            let pending = guard.mempool.values().filter(|tx| tx.sender() == addr).count() as u64;
+            let current_height = guard.storage.get_tip_height().ok().flatten().unwrap_or(0);
+
+            let (bal, confirmed_nonce, session_opt) = guard
+                .state
+                .accounts
+                .get(&addr)
+                .map(|a| (a.balance, a.nonce, a.active_delegation.clone()))
+                .unwrap_or((0, 0, None));
+
+            let pending_all = guard.mempool.values().filter(|tx| tx.sender() == addr).count() as u64;
+            let pending_transfers = guard
+                .mempool
+                .values()
+                .filter(|tx| tx.sender() == addr && matches!(tx, Transaction::Transfer { .. }))
+                .count() as u32;
+
+            let (has_delegated, remaining_uses, expires_at_height) = match session_opt {
+                Some(s) if current_height <= s.expires_at_height => {
+                    let rem = s.remaining_uses.saturating_sub(pending_transfers);
+                    (rem > 0, rem, s.expires_at_height)
+                }
+                _ => (false, 0, 0),
+            };
+
             rpc_ok(req.id, json!({
                 "address": format!("0x{}", hex::encode(addr)),
                 "balance_kitoshis": bal,
                 "balance_psq": bal as f64 / 100_000_000.0,
+                "current_height": current_height,
                 "confirmed_nonce": confirmed_nonce,
-                "next_nonce": confirmed_nonce + pending,
-                "has_delegated_key": has_delegated
+                "next_nonce": confirmed_nonce + pending_all,
+                "has_delegated_key": has_delegated,
+                "remaining_uses": remaining_uses,
+                "expires_at_height": expires_at_height
             }))
         }
         "psq_sendRawTransaction" | "sendRawTransaction" => {
             let raw_hex = extract_str(&req.params, "raw_tx", 0).unwrap_or_default().trim_start_matches("0x").to_string();
             let bytes = match hex::decode(&raw_hex) { Ok(b) => b, _ => return rpc_error(req.id, -32602, "Hex invalido") };
             let tx: Transaction = match Transaction::deserialize_binary(&bytes) { Ok(t) => t, _ => return rpc_error(req.id, -32602, "Tx invalida") };
+
             let mut guard = shared.lock().unwrap();
             let sender = tx.sender();
-            let pending_transfers = guard.mempool.values().filter(|m| m.sender() == sender && matches!(m, Transaction::Transfer { .. })).count() as u64;
-            let expected_auto_nonce = guard.state.accounts.get(&sender).map(|a| a.nonce).unwrap_or(0) + pending_transfers;
-            let is_auto_revoke = matches!(tx, Transaction::RevokeKey { nonce, .. } if pending_transfers > 0 && nonce == expected_auto_nonce);
-            if !is_auto_revoke {
-                if let Err(e) = guard.state.validate_transaction(&tx) { return rpc_error(req.id, -32000, &e.to_string()); }
-            }
-            if matches!(tx, Transaction::Transfer { .. }) && guard.mempool.values().any(|m| m.sender() == sender && matches!(m, Transaction::RevokeKey { .. })) {
+            let next_height = guard.storage.get_tip_height().ok().flatten().unwrap_or(0) + 1;
+
+            if matches!(tx, Transaction::Transfer { .. })
+                && guard.mempool.values().any(|m| m.sender() == sender && matches!(m, Transaction::RevokeKey { .. }))
+            {
                 return rpc_error(req.id, -32001, "Conta em quarentena: RevokeKey pendente");
             }
-            if let Transaction::RevokeKey { nonce: rev_nonce, .. } = tx {
+
+            // Expurgo incondicional anti-front-running: remove TODAS as Transfers pendentes do remetente
+            if matches!(tx, Transaction::RevokeKey { .. }) {
+                if let Err(e) = guard.state.validate_transaction(&tx, next_height) {
+                    return rpc_error(req.id, -32000, &e);
+                }
                 guard.mempool.retain(|_, m| {
-                    let tr_sender = m.sender();
-                    match &*m {
-                        Transaction::Transfer { nonce: tr_nonce, .. } if tr_sender == sender => *tr_nonce < rev_nonce,
-                        _ => true,
-                    }
+                    !(m.sender() == sender && matches!(m, Transaction::Transfer { .. }))
                 });
+            } else {
+                let mut temp_state = guard.state.clone();
+                let mut sender_pending: Vec<Transaction> = guard
+                    .mempool
+                    .values()
+                    .filter(|m| m.sender() == sender)
+                    .cloned()
+                    .collect();
+                sender_pending.sort_by_key(tx_nonce);
+
+                for p_tx in &sender_pending {
+                    if let Err(e) = temp_state.apply_transaction(p_tx, next_height) {
+                        return rpc_error(req.id, -32000, &format!("Erro na fila pendente: {}", e));
+                    }
+                }
+
+                if let Err(e) = temp_state.validate_transaction(&tx, next_height) {
+                    return rpc_error(req.id, -32000, &e);
+                }
             }
+
             let h = tx.hash();
             guard.mempool.insert(h, tx);
             rpc_ok(req.id, json!({ "tx_hash": format!("0x{}", hex::encode(h)) }))
@@ -147,6 +203,7 @@ fn handle_rpc_call(body: &str, shared: &Arc<Mutex<SharedNodeState>>) -> String {
         _ => rpc_error(req.id, -32601, "Metodo nao encontrado"),
     }
 }
+
 pub fn start_rpc_server(bind_addr: String, shared: Arc<Mutex<SharedNodeState>>) {
     std::thread::spawn(move || {
         let server = Server::http(&bind_addr).expect("Falha ao abrir porta RPC");

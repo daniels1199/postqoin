@@ -34,6 +34,14 @@ struct NodeCli {
     peers: Vec<String>,
 }
 
+fn tx_nonce(tx: &Transaction) -> u64 {
+    match tx {
+        Transaction::DelegateKey { nonce, .. }
+        | Transaction::Transfer { nonce, .. }
+        | Transaction::RevokeKey { nonce, .. } => *nonce,
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = NodeCli::parse();
@@ -174,13 +182,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 let next_target = calculate_lwma_target(&window_blocks);
 
-                // Prioridade absoluta para RevokeKey sobre Transfer
+                // Prioridade absoluta para RevokeKey, depois ordena por nonce crescente e fee decrescente
                 let mut raw_txs: Vec<Transaction> = guard.mempool.values().cloned().collect();
                 raw_txs.sort_by(|a, b| {
                     let a_is_revoke = matches!(a, Transaction::RevokeKey { .. });
                     let b_is_revoke = matches!(b, Transaction::RevokeKey { .. });
                     b_is_revoke
                         .cmp(&a_is_revoke)
+                        .then_with(|| tx_nonce(a).cmp(&tx_nonce(b)))
                         .then_with(|| b.fee().cmp(&a.fee()))
                 });
 
@@ -229,12 +238,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut revoking_in_block = HashSet::new();
             for tx in &new_block.transactions {
                 if matches!(tx, Transaction::RevokeKey { .. }) {
-                    if guard.state.validate_transaction(tx).is_ok() {
+                    if guard.state.validate_transaction(tx, next_height).is_ok() {
                         revoking_in_block.insert(tx.sender());
                     }
                 }
             }
 
+            // Simula o estado sequencialmente para permitir multiplas Txs da mesma conta no mesmo bloco
+            let mut temp_state = guard.state.clone();
             let mut valid_txs = Vec::new();
             for tx in &new_block.transactions {
                 if matches!(tx, Transaction::Transfer { .. }) {
@@ -242,11 +253,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
                 }
-                if guard.state.validate_transaction(tx).is_ok() {
+                if temp_state.apply_transaction(tx, next_height).is_ok() {
                     valid_txs.push(tx.clone());
                 }
             }
-
 
             let mut final_block = new_block;
             if valid_txs.len() != final_block.transactions.len() {
@@ -302,4 +312,3 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     Ok(())
 }
-

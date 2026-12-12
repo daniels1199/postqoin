@@ -19,6 +19,14 @@ pub enum P2PMessage {
     TipHeight(u64),
 }
 
+fn tx_nonce(tx: &Transaction) -> u64 {
+    match tx {
+        Transaction::DelegateKey { nonce, .. }
+        | Transaction::Transfer { nonce, .. }
+        | Transaction::RevokeKey { nonce, .. } => *nonce,
+    }
+}
+
 pub async fn start_p2p_server(
     bind_addr: &str,
     shared: Arc<Mutex<SharedNodeState>>,
@@ -65,9 +73,13 @@ pub async fn start_p2p_server(
                         let tx_hash = hex::encode(tx.hash());
                         let mut guard = state_ref.lock().unwrap();
 
-                        let sender = tx.sender();
+                        if guard.mempool.contains_key(&tx.hash()) {
+                            return;
+                        }
 
-                        // Se ja existe um RevokeKey pendente para este endereco, bloqueia novas Transfers
+                        let sender = tx.sender();
+                        let next_height = guard.storage.get_tip_height().ok().flatten().unwrap_or(0) + 1;
+
                         if matches!(tx, Transaction::Transfer { .. }) {
                             let has_pending_revoke = guard
                                 .mempool
@@ -78,21 +90,36 @@ pub async fn start_p2p_server(
                             }
                         }
 
-                        // Se a transacao recebida for um RevokeKey, expurga imediatamente qualquer Transfer pendente do remetente
-                        if let Transaction::RevokeKey { nonce: rev_nonce, .. } = tx {
+                        // Expurgo incondicional anti-front-running: remove TODAS as Transfers pendentes do remetente
+                        if matches!(tx, Transaction::RevokeKey { .. }) {
+                            if let Err(e) = guard.state.validate_transaction(&tx, next_height) {
+                                eprintln!("[P2P] RevokeKey {} rejeitada de {}: {}", tx_hash, peer, e);
+                                return;
+                            }
                             guard.mempool.retain(|_, m_tx| {
-                    let tr_sender = m_tx.sender();
-                    match &*m_tx {
-                        Transaction::Transfer { nonce: tr_nonce, .. } if tr_sender == sender => *tr_nonce < rev_nonce,
-                        _ => true,
-                    }
-                });
-                        }
-
-                        if guard.mempool.contains_key(&tx.hash()) {
+                                !(m_tx.sender() == sender && matches!(m_tx, Transaction::Transfer { .. }))
+                            });
+                            guard.mempool.insert(tx.hash(), tx);
+                            println!("[P2P] RevokeKey {} validada e Transfers expurgadas (peer {})", tx_hash, peer);
                             return;
                         }
-                        match guard.state.validate_transaction(&tx) {
+
+                        let mut temp_state = guard.state.clone();
+                        let mut sender_pending: Vec<Transaction> = guard
+                            .mempool
+                            .values()
+                            .filter(|m_tx| m_tx.sender() == sender)
+                            .cloned()
+                            .collect();
+                        sender_pending.sort_by_key(tx_nonce);
+
+                        for p_tx in &sender_pending {
+                            if temp_state.apply_transaction(p_tx, next_height).is_err() {
+                                return;
+                            }
+                        }
+
+                        match temp_state.validate_transaction(&tx, next_height) {
                             Ok(()) => {
                                 guard.mempool.insert(tx.hash(), tx);
                                 println!(
@@ -343,9 +370,10 @@ pub async fn resolve_fork_with_peer(
             .save_state(&snapshot)
             .map_err(|e| e.to_string())?;
 
+        let next_height = peer_tip + 1;
         for tx in orphaned_txs {
             if !guard.mempool.contains_key(&tx.hash())
-                && guard.state.validate_transaction(&tx).is_ok()
+                && guard.state.validate_transaction(&tx, next_height).is_ok()
             {
                 guard.mempool.insert(tx.hash(), tx);
             }
